@@ -1,0 +1,18 @@
+# Local secrets and machine-specific files
+llm.local.json
+tunnel.local.json
+公網網址.txt
+
+# Runtime data (chat database, uploaded files, course exports, logs)
+data/
+exports/
+logs/
+server*.log
+
+node_modules/
+
+# Tray: renamed pythonw made by tray/relink_launcher.bat
+tray/pythonw_classchat.exe
+tray/*.dll
+tray/pyvenv.cfg
+tray/__pycache__/

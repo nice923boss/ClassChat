@@ -1,0 +1,5 @@
+{
+  "baseUrl": "http://127.0.0.1:8080/v1",
+  "apiKey": "",
+  "model": "qwen3.6-35b-a3b"
+}

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#2E9A4A">
+  <title>ClassChat 暫時連不上</title>
+  <style>
+    html, body { height: 100%; margin: 0; }
+    body {
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+      padding: calc(24px + env(safe-area-inset-top)) 20px calc(16px + env(safe-area-inset-bottom));
+      box-sizing: border-box; background: #f6f7f2; color: #222;
+      font-family: system-ui, -apple-system, "Segoe UI", "Microsoft JhengHei", "PingFang TC", sans-serif;
+      text-align: center;
+    }
+    .card { background: #fff; border-radius: 16px; box-shadow: 0 2px 12px rgba(0,0,0,.08); padding: 28px 24px; max-width: 380px; }
+    img { width: 88px; height: 88px; }
+    h1 { font-size: 20px; margin: 12px 0 8px; }
+    p { color: #666; font-size: 14px; line-height: 1.7; margin: 6px 0; text-align: left; }
+    a.btn {
+      display: inline-block; margin-top: 16px; padding: 11px 26px; border-radius: 999px;
+      background: #3faf5a; color: #fff; text-decoration: none; font-weight: 600;
+    }
+    .credit { color: #aaa; font-size: 12px; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <img src="/img/logo.png" alt="">
+    <h1>目前連不上 ClassChat</h1>
+    <p>可能是網路中斷，或講師的電腦還沒開啟 ClassChat。</p>
+    <p>學員：請確認網路，或等上課時間再開啟。</p>
+    <p>講師：請在電腦上執行 start.bat。</p>
+    <a class="btn" href="">重新整理</a>
+  </div>
+  <div class="credit">製作者：黃政文</div>
+</body>
+</html>
