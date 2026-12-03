@@ -227,10 +227,14 @@ class ClassChatTray:
         )
 
     def on_quit(self, icon: pystray.Icon, item: pystray.MenuItem) -> None:
+        # The dialog gets its own thread: shown inside pystray's message loop it ignores mouse clicks.
+        threading.Thread(target=self.confirm_quit, daemon=True).start()
+
+    def confirm_quit(self) -> None:
         if self.busy and self.quit_event.is_set():
             return
         if confirm("結束後學員會暫時連不上聊天室；Tunnel（cloudflared）維持執行，不影響其他網站。\n\n確定要結束 ClassChat？"):
-            threading.Thread(target=self.quit, daemon=True).start()
+            self.quit()
 
     def build_menu(self) -> pystray.Menu:
         idle = lambda item: not self.busy  # noqa: E731
