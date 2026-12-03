@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import subprocess
+import tempfile
 import threading
 import urllib.request
 from pathlib import Path
@@ -57,14 +58,20 @@ def run_ps(script: str, *args: str, timeout: int = 600) -> tuple[int, str]:
         f"try {{ & '{path}' {' '.join(args)}; exit $LASTEXITCODE }} "
         "catch { Write-Host \"[錯誤] $($_.Exception.Message)\"; exit 1 }"
     )
-    result = subprocess.run(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
-        capture_output=True,
-        timeout=timeout,
-        creationflags=NO_WINDOW,
-        cwd=ROOT,
-    )
-    output = (result.stdout + result.stderr).decode("utf-8", "replace").strip()
+    # Output goes to a temp file, not a pipe: start.ps1 launches node and cloudflared, which inherit
+    # PowerShell's handles; with a pipe, reading would wait until those long-lived processes exit.
+    with tempfile.TemporaryFile() as out:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            timeout=timeout,
+            creationflags=NO_WINDOW,
+            cwd=ROOT,
+        )
+        out.seek(0)
+        output = out.read().decode("utf-8", "replace").strip()
     return result.returncode, output
 
 
