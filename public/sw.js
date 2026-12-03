@@ -6,8 +6,10 @@ const CACHE = 'classchat-offline-v1';
 const OFFLINE = '/offline.html';
 const LOGO = '/img/logo.png';
 const APP_PAGE = /^\/(?:[2-9A-Za-z]{4}\/?|g\/\d+)?$/;
-// 502/504: cloudflared up, ClassChat down. 52x/530: Cloudflare cannot reach the tunnel.
-const SERVER_DOWN = new Set([502, 503, 504, 520, 521, 522, 523, 524, 530]);
+// ClassChat serves app pages as static HTML, so any 5xx on them comes from the path in between:
+// 502/504 cloudflared up but ClassChat down, 52x/530 Cloudflare cannot reach the tunnel, and
+// whatever other code Cloudflare picks. 4xx (e.g. a Cloudflare challenge) is shown as is.
+const serverDown = (res) => res.status >= 500;
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -37,7 +39,7 @@ self.addEventListener('fetch', (event) => {
   if (req.mode === 'navigate') {
     if (!APP_PAGE.test(url.pathname)) return;
     event.respondWith(
-      fetch(req).then((res) => (SERVER_DOWN.has(res.status) ? offlinePage() : res)).catch(offlinePage),
+      fetch(req).then((res) => (serverDown(res) ? offlinePage() : res)).catch(offlinePage),
     );
   } else if (url.pathname === LOGO) {
     // The offline page's only image.

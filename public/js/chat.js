@@ -3,7 +3,7 @@
 import { get, post, patch, del, getToken } from './api.js';
 import { connectWs } from './ws.js';
 import { createSwarm } from './swarm.js';
-import { uploadFile } from './media.js';
+import { uploadFile, interruptedUploads, isSameFile, abandonUpload } from './media.js';
 import { createComposer, snippetOf } from './composer.js';
 import { openViewer, canPreview } from './viewer.js';
 import { renderDrive, chooseFolder } from './drive.js';
@@ -364,32 +364,81 @@ export function openChat(container, { gid, isAdmin, headerActions, onBack, onGro
     }
   }
 
+  // A pending upload card. job: {file, replyTo, uploadId, ctrl, started, progress, el, bar, note, acts}
+  function uploadCard(job, name, size) {
+    job.bar = h('i');
+    job.note = h('div.up-note');
+    job.acts = h('div.acts');
+    job.el = h('div.msg.mine.uploading',
+      h('div.col', h('div.file-card',
+        h('div.ficon', fileExt(name)),
+        h('div.grow', h('div.fname', name), h('div.fsize', fmtSize(size)), h('div.bar', job.bar), job.note, job.acts),
+        iconBtn('close', '取消傳送', () => dropJob(job)),
+      )),
+    );
+    pendingEl.append(job.el);
+    return job;
+  }
+
+  function dropJob(job) {
+    if (job.started) {
+      job.ctrl.abort(); // uploadFile frees the server copy, pump removes the card
+      return;
+    }
+    const i = queue.indexOf(job);
+    if (i >= 0) queue.splice(i, 1);
+    if (job.uploadId) abandonUpload(job.uploadId);
+    job.el.remove();
+  }
+
+  function stall(job, text, ...acts) {
+    job.started = false;
+    job.ctrl = new AbortController();
+    job.el.classList.add('stalled');
+    job.note.textContent = text;
+    clear(job.acts, acts);
+  }
+
+  function requeue(job) {
+    job.el.classList.remove('stalled');
+    job.note.textContent = '';
+    clear(job.acts);
+    queue.push(job);
+    pump();
+  }
+
   function onFiles(files, replyTo) {
     if (!isOpen()) {
       toast('課程已結束，無法傳送檔案', 'error');
       return;
     }
     for (const file of files) {
-      const bar = h('i');
-      const job = { file, replyTo, ctrl: new AbortController(), started: false, el: null, bar };
-      job.el = h('div.msg.mine.uploading',
-        h('div.col', h('div.file-card',
-          h('div.ficon', fileExt(file.name)),
-          h('div.grow', h('div.fname', file.name), h('div.fsize', fmtSize(file.size)), h('div.bar', bar)),
-          iconBtn('close', '取消傳送', () => {
-            job.ctrl.abort();
-            if (!job.started) {
-              queue.splice(queue.indexOf(job), 1);
-              job.el.remove();
-            }
-          }),
-        )),
-      );
-      pendingEl.append(job.el);
-      queue.push(job);
+      queue.push(uploadCard({ file, replyTo, uploadId: null, ctrl: new AbortController(), started: false }, file.name, file.size));
     }
     if (tab === 'chat') scrollToBottom();
     pump();
+  }
+
+  // Uploads cut off on an earlier visit (page closed, phone slept): the browser can't reopen
+  // the file by itself, so ask for it again and carry on from the chunks the server kept.
+  function restoreInterrupted() {
+    if (!isOpen()) return;
+    for (const rec of interruptedUploads(gid, 'chat')) {
+      const job = uploadCard({ file: null, replyTo: rec.replyTo, uploadId: rec.id, ctrl: new AbortController(), started: false }, rec.name, rec.size);
+      const pick = h('input', { type: 'file', hidden: true });
+      pick.addEventListener('change', async () => {
+        const file = pick.files[0];
+        pick.value = '';
+        if (!file) return;
+        if (!(await isSameFile(file, rec))) {
+          toast('這不是當初上傳的那個檔案，請選同一個檔案', 'error');
+          return;
+        }
+        job.file = file;
+        requeue(job);
+      });
+      stall(job, '上傳中斷了，選擇同一個檔案即可接著傳', btn('選擇檔案續傳', () => pick.click(), 'sm primary'), pick);
+    }
   }
 
   async function pump() {
@@ -398,13 +447,19 @@ export function openChat(container, { gid, isAdmin, headerActions, onBack, onGro
     while (queue.length && !destroyed) {
       const job = queue.shift();
       job.started = true;
+      let keep = false;
       try {
         const res = await uploadFile({
           gid,
           file: job.file,
           replyTo: job.replyTo,
+          resumeId: job.uploadId,
           signal: job.ctrl.signal,
+          onStart: (id) => {
+            job.uploadId = id;
+          },
           onProgress: (p) => {
+            job.progress = p;
             job.bar.style.width = `${Math.round(p * 100)}%`;
           },
         });
@@ -414,9 +469,16 @@ export function openChat(container, { gid, isAdmin, headerActions, onBack, onGro
           if (!isAdmin && res.message.file) swarm.addSeed(res.message.file.id, job.file);
         }
       } catch (err) {
-        if (err.name !== 'AbortError') toastError(new Error(`${job.file.name}：${err.message}`));
+        keep = err.resumable && !destroyed;
+        if (keep) {
+          job.uploadId = err.uploadId;
+          const pct = Math.round((job.progress ?? 0) * 100);
+          stall(job, `上傳中斷（已傳 ${pct}%），連線恢復後按續傳`, btn('續傳', () => requeue(job), 'sm primary'));
+        } else if (err.name !== 'AbortError') {
+          toastError(new Error(`${job.file.name}：${err.message}`));
+        }
       } finally {
-        job.el.remove();
+        if (!keep) job.el.remove();
       }
     }
     uploading = false;
@@ -594,6 +656,7 @@ export function openChat(container, { gid, isAdmin, headerActions, onBack, onGro
     applyGroup();
     clear(headActs, headerActions?.({ getGroup: () => state?.group, switchTab }) ?? []);
     renderAll(false);
+    restoreInterrupted();
     scrollToBottom();
     wsConn = connectWs({
       gid,

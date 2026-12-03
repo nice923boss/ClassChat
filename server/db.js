@@ -1,6 +1,7 @@
 // SQLite persistence (node:sqlite). All SQL lives here; callers get plain JSON-ready objects.
 import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
+import path from 'node:path';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -60,6 +61,27 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_group ON messages(group_id, id);
 CREATE INDEX IF NOT EXISTS idx_messages_reply ON messages(reply_to);
 CREATE INDEX IF NOT EXISTS idx_members_group ON members(group_id);
+-- Extra sign-ins of one student, added with a one-time code (e.g. Safari first, then the iPhone
+-- home-screen app, which keeps its own storage).
+CREATE TABLE IF NOT EXISTS member_tokens (
+  token_hash TEXT PRIMARY KEY,
+  member_id INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_member_tokens_member ON member_tokens(member_id);
+-- Uploads in progress, so a restart (stop.bat, power loss) doesn't lose them: where the file
+-- goes when done, and which chunks are already on disk.
+CREATE TABLE IF NOT EXISTS upload_jobs (
+  file_id TEXT PRIMARY KEY,
+  chunk_size INTEGER NOT NULL,
+  dest TEXT NOT NULL,
+  parent_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS upload_parts (
+  file_id TEXT NOT NULL,
+  idx INTEGER NOT NULL,
+  PRIMARY KEY (file_id, idx)
+);
 CREATE INDEX IF NOT EXISTS idx_files_group ON files(group_id);
 CREATE INDEX IF NOT EXISTS idx_files_src ON files(group_id, src_path);
 -- 課程資料夾: a per-group tree the teacher manages; files reuse the files table (P2P pieces).
@@ -74,6 +96,15 @@ CREATE TABLE IF NOT EXISTS drive_items (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_drive_group ON drive_items(group_id, parent_id);
+-- Drive folders kept in step with a folder on this PC ("從電腦加入" a folder). root_id is the
+-- folder the teacher linked; its sub-folders point back to it.
+CREATE TABLE IF NOT EXISTS drive_sync (
+  folder_id INTEGER PRIMARY KEY,
+  group_id INTEGER NOT NULL,
+  root_id INTEGER NOT NULL,
+  src_path TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_drive_sync_group ON drive_sync(group_id);
 `;
 
 // No 0/O/1/I/L so codes survive being read aloud or typed from a projector.
@@ -109,13 +140,16 @@ export function fileJson(f) {
     dur: f.duration ?? null,
     url: `/f/${f.id}.${f.ext}`,
     view: VIEW_EXTS.has(f.ext) ? `/v/${f.id}.${f.ext}` : null,
-    thumb: f.has_thumb ? `/t/${f.id}.jpg` : null,
+    // A linked original can be edited, which replaces its thumbnail under the same name.
+    thumb: f.has_thumb ? `/t/${f.id}.jpg${f.src_mtime ? `?v=${f.src_mtime}` : ''}` : null,
     linked: !!f.src_path,
   };
 }
 
 /** Extensions that can be opened as a web page in a new tab (served sandboxed via /v/). */
 export const VIEW_EXTS = new Set(['html', 'htm', 'svg']);
+/** Pages in 課程資料夾 open with the files around them (style.css, img/…), see serveSite. */
+export const SITE_EXTS = new Set(['html', 'htm']);
 
 function snippet(kind, body, fname) {
   if (kind === 'image') return '[圖片]';
@@ -182,32 +216,49 @@ function groupJson(g) {
   };
 }
 
-function driveJson(d, withPaths = false) {
+/** A linked file that sits right in a synced folder on this PC, so the sync owns it. */
+const mirrored = (fileSrc, dir) => !!fileSrc && !!dir && path.dirname(fileSrc) === dir;
+
+/**
+ * synced: the folder follows a folder on this PC. locked: the sync owns the item (a synced
+ * sub-folder, or a file from the synced folder), so it is renamed or removed on the PC.
+ * syncDir maps synced folder ids to their paths.
+ */
+function driveJson(d, withPaths = false, syncDir = new Map()) {
+  const synced = !!d.s_src;
+  const locked = synced ? d.s_root !== d.id : mirrored(d.f_src, syncDir.get(d.parent_id));
+  const srcPath = d.f_src ?? d.s_src;
+  const file =
+    d.kind === 'file' && d.f_name
+      ? fileJson({
+          id: d.file_id,
+          name: d.f_name,
+          mime: d.f_mime,
+          ext: d.f_ext,
+          size: d.f_size,
+          has_thumb: d.f_thumb,
+          width: d.f_w,
+          height: d.f_h,
+          duration: d.f_dur,
+          src_path: d.f_src,
+          src_mtime: d.f_mt,
+        })
+      : null;
   return {
     id: d.id,
     parentId: d.parent_id ?? null,
     kind: d.kind,
     name: d.name,
     createdAt: d.created_at,
-    file:
-      d.kind === 'file' && d.f_name
-        ? fileJson({
-            id: d.file_id,
-            name: d.f_name,
-            mime: d.f_mime,
-            ext: d.f_ext,
-            size: d.f_size,
-            has_thumb: d.f_thumb,
-            width: d.f_w,
-            height: d.f_h,
-            duration: d.f_dur,
-            src_path: d.f_src,
-          })
-        : null,
-    // The teacher sees where a linked file lives on this PC; students never get the path.
-    ...(withPaths && d.f_src ? { srcPath: d.f_src } : {}),
+    file: file && SITE_EXTS.has(d.f_ext) ? { ...file, view: `/p/${file.id}/${d.id}/${encodeURIComponent(d.name)}` } : file,
+    ...(synced ? { synced } : {}),
+    ...(locked ? { locked } : {}),
+    // The teacher sees where a linked file or folder lives on this PC; students never get the path.
+    ...(withPaths && srcPath ? { srcPath } : {}),
   };
 }
+
+const driveItem = (d) => (d ? { id: d.id, gid: d.group_id, parentId: d.parent_id ?? null, kind: d.kind, name: d.name, fileId: d.file_id } : null);
 
 /** "報告.pdf" → "報告 (2).pdf" until it doesn't clash with a sibling. */
 export function uniqueName(name, taken) {
@@ -281,12 +332,18 @@ export function openStore(dbPath, defaults = {}) {
       'INSERT INTO members (group_id, name, role, token_hash, joined_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)',
     ),
     memberById: db.prepare('SELECT * FROM members WHERE id = ?'),
-    memberByToken: db.prepare('SELECT * FROM members WHERE token_hash = ?'),
+    memberByToken: db.prepare(`
+      SELECT * FROM members WHERE token_hash = ?
+      UNION ALL SELECT m.* FROM member_tokens t JOIN members m ON m.id = t.member_id WHERE t.token_hash = ?
+      LIMIT 1`),
+    tokenInsert: db.prepare('INSERT INTO member_tokens (token_hash, member_id, created_at) VALUES (?, ?, ?)'),
     teacherOf: db.prepare("SELECT * FROM members WHERE group_id = ? AND role = 'teacher' ORDER BY id LIMIT 1"),
     membersOf: db.prepare('SELECT * FROM members WHERE group_id = ? AND kicked = 0 ORDER BY role DESC, id'),
     memberTouch: db.prepare('UPDATE members SET last_seen_at = ? WHERE id = ?'),
     memberKick: db.prepare('UPDATE members SET kicked = 1, token_hash = NULL WHERE id = ? AND role = ?'),
-    memberRevoke: db.prepare('UPDATE members SET token_hash = NULL WHERE id = ?'),
+    memberRevoke: db.prepare('UPDATE members SET token_hash = NULL WHERE token_hash = ?'),
+    tokenRevoke: db.prepare('DELETE FROM member_tokens WHERE token_hash = ?'),
+    tokensDrop: db.prepare('DELETE FROM member_tokens WHERE member_id = ?'),
     memberRead: db.prepare('UPDATE members SET last_read_id = ? WHERE id = ? AND last_read_id < ?'),
     teacherRename: db.prepare("UPDATE members SET name = ? WHERE role = 'teacher'"),
     messageInsert: db.prepare(
@@ -302,7 +359,11 @@ export function openStore(dbPath, defaults = {}) {
       'INSERT INTO files (id, group_id, member_id, name, mime, ext, size, created_at, src_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
     ),
     fileBySrc: db.prepare("SELECT * FROM files WHERE group_id = ? AND src_path = ? AND status = 'ready' LIMIT 1"),
-    fileRefresh: db.prepare('UPDATE files SET size = ?, sha256 = ?, pieces = ?, src_mtime = ? WHERE id = ?'),
+    // The old thumbnail shows the old content, so it goes (the teacher's console makes a new one).
+    fileRefresh: db.prepare(
+      'UPDATE files SET size = ?, sha256 = ?, pieces = ?, src_mtime = ?, has_thumb = 0, width = NULL, height = NULL, duration = NULL WHERE id = ?',
+    ),
+    fileThumb: db.prepare('UPDATE files SET has_thumb = 1, width = ?, height = ?, duration = ? WHERE id = ?'),
     fileSrcMtime: db.prepare('UPDATE files SET src_mtime = ? WHERE id = ?'),
     fileById: db.prepare('SELECT * FROM files WHERE id = ?'),
     fileReady: db.prepare(
@@ -315,14 +376,34 @@ export function openStore(dbPath, defaults = {}) {
     fileIdsOfGroup: db.prepare('SELECT id, ext, has_thumb FROM files WHERE group_id = ?'),
     staleUploads: db.prepare("SELECT id, ext FROM files WHERE status = 'uploading' AND created_at < ?"),
     fileDelete: db.prepare('DELETE FROM files WHERE id = ?'),
+    jobInsert: db.prepare('INSERT INTO upload_jobs (file_id, chunk_size, dest, parent_id) VALUES (?, ?, ?, ?)'),
+    jobById: db.prepare('SELECT * FROM upload_jobs WHERE file_id = ?'),
+    jobParts: db.prepare('SELECT idx FROM upload_parts WHERE file_id = ? ORDER BY idx'),
+    partInsert: db.prepare('INSERT OR IGNORE INTO upload_parts (file_id, idx) VALUES (?, ?)'),
+    jobDelete: db.prepare('DELETE FROM upload_jobs WHERE file_id = ?'),
+    partsDelete: db.prepare('DELETE FROM upload_parts WHERE file_id = ?'),
+    // Jobs whose file row is gone or finished (group deleted, upload completed before a crash).
+    jobsOrphan: db.prepare(
+      "DELETE FROM upload_jobs WHERE file_id NOT IN (SELECT id FROM files WHERE status = 'uploading')",
+    ),
+    partsOrphan: db.prepare('DELETE FROM upload_parts WHERE file_id NOT IN (SELECT file_id FROM upload_jobs)'),
     fileRefs: db.prepare(
       'SELECT (SELECT COUNT(*) FROM messages WHERE file_id = ?1 AND deleted = 0) + (SELECT COUNT(*) FROM drive_items WHERE file_id = ?1) AS n',
     ),
     driveList: db.prepare(`
       SELECT d.*, f.name AS f_name, f.mime AS f_mime, f.ext AS f_ext, f.size AS f_size, f.has_thumb AS f_thumb,
-        f.width AS f_w, f.height AS f_h, f.duration AS f_dur, f.src_path AS f_src
-      FROM drive_items d LEFT JOIN files f ON f.id = d.file_id
+        f.width AS f_w, f.height AS f_h, f.duration AS f_dur, f.src_path AS f_src, f.src_mtime AS f_mt,
+        s.src_path AS s_src, s.root_id AS s_root
+      FROM drive_items d LEFT JOIN files f ON f.id = d.file_id LEFT JOIN drive_sync s ON s.folder_id = d.id
       WHERE d.group_id = ? ORDER BY d.kind = 'file', d.name COLLATE NOCASE`),
+    driveChildCount: db.prepare('SELECT COUNT(*) AS n FROM drive_items WHERE parent_id = ?'),
+    syncSet: db.prepare(`
+      INSERT INTO drive_sync (folder_id, group_id, root_id, src_path) VALUES (?, ?, ?, ?)
+      ON CONFLICT(folder_id) DO UPDATE SET root_id = excluded.root_id, src_path = excluded.src_path`),
+    syncGet: db.prepare('SELECT * FROM drive_sync WHERE folder_id = ?'),
+    syncRootsAll: db.prepare('SELECT * FROM drive_sync WHERE root_id = folder_id ORDER BY folder_id'),
+    syncRootsOf: db.prepare('SELECT * FROM drive_sync WHERE group_id = ? AND root_id = folder_id ORDER BY folder_id'),
+    syncDelete: db.prepare('DELETE FROM drive_sync WHERE folder_id = ?'),
     driveById: db.prepare('SELECT * FROM drive_items WHERE id = ?'),
     driveInsert: db.prepare(
       'INSERT INTO drive_items (group_id, parent_id, kind, name, file_id, member_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -422,7 +503,9 @@ export function openStore(dbPath, defaults = {}) {
         const files = q.fileIdsOfGroup.all(id);
         db.prepare('DELETE FROM messages WHERE group_id = ?').run(id);
         db.prepare('DELETE FROM drive_items WHERE group_id = ?').run(id);
+        db.prepare('DELETE FROM drive_sync WHERE group_id = ?').run(id);
         db.prepare('DELETE FROM files WHERE group_id = ?').run(id);
+        db.prepare('DELETE FROM member_tokens WHERE member_id IN (SELECT id FROM members WHERE group_id = ?)').run(id);
         db.prepare('DELETE FROM members WHERE group_id = ?').run(id);
         db.prepare('DELETE FROM groups WHERE id = ?').run(id);
         return files;
@@ -436,11 +519,21 @@ export function openStore(dbPath, defaults = {}) {
       return memberJson(q.memberById.get(Number(lastInsertRowid)));
     },
     getMember: (id) => memberJson(q.memberById.get(id)),
-    memberByToken: (hash) => memberJson(q.memberByToken.get(hash)),
+    memberByToken: (hash) => memberJson(q.memberByToken.get(hash, hash)),
+    /** Another sign-in for the same student (second browser, iPhone home-screen app). */
+    addToken: (mid, hash) => q.tokenInsert.run(hash, mid, Date.now()),
     listMembers: (gid) => q.membersOf.all(gid).map(memberJson),
     touchMember: (id) => q.memberTouch.run(Date.now(), id),
-    kickStudent: (id) => q.memberKick.run(id, 'student').changes > 0,
-    revokeToken: (id) => q.memberRevoke.run(id),
+    kickStudent: (id) =>
+      tx(() => {
+        q.tokensDrop.run(id);
+        return q.memberKick.run(id, 'student').changes > 0;
+      }),
+    /** Signs out one device; the student's other sign-ins keep working. */
+    revokeToken(hash) {
+      q.memberRevoke.run(hash);
+      q.tokenRevoke.run(hash);
+    },
     setRead: (mid, lastId) => q.memberRead.run(lastId, mid, lastId).changes > 0,
 
     insertMessage({ gid, mid, kind, body = '', fileId = null, replyTo = null }) {
@@ -473,6 +566,7 @@ export function openStore(dbPath, defaults = {}) {
       return q.fileById.get(id);
     },
     setSrcMtime: (id, mtime) => q.fileSrcMtime.run(mtime, id),
+    setFileThumb: (id, { width, height, duration }) => q.fileThumb.run(width ?? null, height ?? null, duration ?? null, id),
     getFileRow: (id) => q.fileById.get(id) ?? null,
     markFileReady(id, { sha256, pieces, hasThumb, width, height, duration }) {
       q.fileReady.run(sha256, JSON.stringify(pieces), hasThumb ? 1 : 0, width ?? null, height ?? null, duration ?? null, id);
@@ -481,19 +575,70 @@ export function openStore(dbPath, defaults = {}) {
     listFiles: (gid) =>
       q.filesOf.all(gid).map((f) => ({ ...fileJson(f), messageId: f.message_id, sentAt: f.sent_at, uploader: f.uploader })),
     staleUploads: (olderThan) => q.staleUploads.all(olderThan),
+    addUploadJob: ({ fileId, chunkSize, dest, parentId }) => q.jobInsert.run(fileId, chunkSize, dest, parentId ?? null),
+    /** { chunkSize, dest, parentId, received:[index] } or null. */
+    uploadJob(fileId) {
+      const j = q.jobById.get(fileId);
+      if (!j) return null;
+      const received = q.jobParts.all(fileId).map((p) => p.idx);
+      return { chunkSize: j.chunk_size, dest: j.dest, parentId: j.parent_id ?? null, received };
+    },
+    addUploadPart: (fileId, idx) => q.partInsert.run(fileId, idx),
+    dropUploadJob(fileId) {
+      q.jobDelete.run(fileId);
+      q.partsDelete.run(fileId);
+    },
+    dropOrphanUploadJobs() {
+      q.jobsOrphan.run();
+      q.partsOrphan.run();
+    },
     fileRefCount: (id) => Number(q.fileRefs.get(id).n),
 
-    listDrive: (gid, { withPaths = false } = {}) => q.driveList.all(gid).map((d) => driveJson(d, withPaths)),
+    listDrive(gid, { withPaths = false } = {}) {
+      const rows = q.driveList.all(gid);
+      const syncDir = new Map(rows.filter((d) => d.s_src).map((d) => [d.id, d.s_src]));
+      return rows.map((d) => driveJson(d, withPaths, syncDir));
+    },
+    driveChildCount: (id) => Number(q.driveChildCount.get(id).n),
+    setDriveSync: ({ folderId, gid, rootId, srcPath }) => q.syncSet.run(folderId, gid, rootId, srcPath),
+    /** { folderId, gid, rootId, srcPath } when the folder follows a folder on this PC, else null. */
+    driveSyncOf(folderId) {
+      const s = folderId == null ? null : q.syncGet.get(folderId);
+      return s ? { folderId: s.folder_id, gid: s.group_id, rootId: s.root_id, srcPath: s.src_path } : null;
+    },
+    /** The folders the teacher linked (one sync run each), for one group or all of them. */
+    driveSyncRoots: (gid) =>
+      (gid == null ? q.syncRootsAll.all() : q.syncRootsOf.all(gid)).map((s) => ({
+        folderId: s.folder_id,
+        gid: s.group_id,
+        rootId: s.root_id,
+        srcPath: s.src_path,
+      })),
+    /** The folder stops following the PC and becomes an ordinary drive folder. */
+    dropDriveSync: (folderId) => q.syncDelete.run(folderId),
+    /** Same rule as `locked` in listDrive. */
+    isSyncLocked(id) {
+      const d = q.driveById.get(id);
+      if (!d) return false;
+      const own = q.syncGet.get(id);
+      if (own) return own.root_id !== id;
+      if (d.kind !== 'file' || d.parent_id == null) return false;
+      return mirrored(q.fileById.get(d.file_id)?.src_path, q.syncGet.get(d.parent_id)?.src_path);
+    },
     driveHasFile: (gid, parentId, fileId) => !!q.driveFileIn.get(gid, parentId, fileId),
     findDriveFolder(gid, parentId, name) {
       const hit = q.driveSiblings.all(gid, parentId).find((r) => r.name === name);
       const d = hit && q.driveById.get(hit.id);
       return d?.kind === 'folder' ? d.id : null;
     },
-    getDriveItem(id) {
-      const d = q.driveById.get(id);
-      return d ? { id: d.id, gid: d.group_id, parentId: d.parent_id ?? null, kind: d.kind, name: d.name, fileId: d.file_id } : null;
+    /** A file or folder by name in one folder; exact spelling first, then ignoring case (as on Windows). */
+    driveChild(gid, parentId, name) {
+      const kids = q.driveSiblings.all(gid, parentId);
+      const low = name.toLowerCase();
+      const hit = kids.find((r) => r.name === name) ?? kids.find((r) => r.name.toLowerCase() === low);
+      return hit ? driveItem(q.driveById.get(hit.id)) : null;
     },
+    getDriveItem: (id) => driveItem(q.driveById.get(id)),
     /** Insert a folder or file under parentId (null = root); clashing names get " (2)". */
     addDriveItem({ gid, parentId = null, kind, name, fileId = null, mid }) {
       const taken = q.driveSiblings.all(gid, parentId).map((r) => r.name);
@@ -527,7 +672,10 @@ export function openStore(dbPath, defaults = {}) {
       const ids = store.driveSubtree(id);
       return tx(() => {
         const fileIds = ids.map((i) => q.driveById.get(i)?.file_id).filter(Boolean);
-        for (const i of ids) q.driveDelete.run(i);
+        for (const i of ids) {
+          q.driveDelete.run(i);
+          q.syncDelete.run(i);
+        }
         const orphans = [];
         for (const fid of new Set(fileIds)) {
           if (Number(q.fileRefs.get(fid).n) > 0) continue;

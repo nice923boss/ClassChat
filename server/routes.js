@@ -6,7 +6,7 @@ import express from 'express';
 import QRCode from 'qrcode';
 import { z } from 'zod';
 import { HttpError, clientIp, rateLimiter, bearerToken } from './auth.js';
-import { CODE_RE, hashToken, verifyPassword } from './db.js';
+import { CODE_RE, fileJson, hashToken, verifyPassword } from './db.js';
 import { kindForMime } from './files.js';
 import { getPublicUrl } from './config.js';
 import { revealFolder } from './reveal.js';
@@ -64,10 +64,15 @@ function driveParent(store, gid, parentId) {
   if (parentId == null) return null;
   const p = store.getDriveItem(parentId);
   if (!p || p.gid !== gid || p.kind !== 'folder') throw new HttpError(400, '目標資料夾不存在');
+  // A synced folder shows exactly what is in the folder on the PC.
+  if (store.driveSyncOf(p.id)) throw new HttpError(409, SYNCED_TARGET);
   return p.id;
 }
 
-export function chatRoutes({ store, files, hub, identity, config }) {
+const SYNCED_TARGET = '這個資料夾跟電腦上的資料夾同步，不能在這裡新增項目；請把檔案放進電腦上的原資料夾。';
+const SYNCED_ITEM = '這個項目跟電腦上的資料夾同步，請到電腦上的原資料夾改名或刪除。';
+
+export function chatRoutes({ store, files, zips, hub, sync, identity, config }) {
   const r = express.Router();
 
   function post(gid, member, { kind, body = '', fileId = null, replyTo = null }) {
@@ -158,6 +163,9 @@ export function chatRoutes({ store, files, hub, identity, config }) {
         hub.broadcast(group.id, { t: 'group', group: studentGroupView(g), announcement: null });
       }
       hub.broadcast(group.id, { t: 'del', id });
+      // The teacher's group list shows the latest line; it may have been the one just unsent.
+      const [latest] = store.listMessages(group.id, { limit: 1 });
+      hub.broadcastLobby({ t: 'lobby', gid: group.id, unsent: true, at: latest?.at ?? null, last: latest ? snippetOf(latest) : '' });
       res.json({ ok: true });
     }),
   );
@@ -188,7 +196,19 @@ export function chatRoutes({ store, files, hub, identity, config }) {
     wrap((req, res) => {
       const gid = intParam(req.params.gid, '群組編號');
       const { isAdmin } = identity(req, gid);
+      sync?.poke(gid); // changes on the PC arrive as a 'drive' event when the check finishes
       res.json({ items: store.listDrive(gid, { withPaths: isAdmin }) });
+    }),
+  );
+
+  // Whole folder as one .zip: answers a short-lived /z/ URL the browser can download directly.
+  r.post(
+    '/api/groups/:gid/drive/zip',
+    wrap((req, res) => {
+      const gid = intParam(req.params.gid, '群組編號');
+      const { group } = identity(req, gid);
+      const { folderId } = parse(z.object({ folderId: ParentId }), req.body);
+      res.json(zips.prepare(group, folderId));
     }),
   );
 
@@ -221,9 +241,6 @@ export function chatRoutes({ store, files, hub, identity, config }) {
     parentId: ParentId,
   });
 
-  /** Uploads headed for the 課程資料夾 instead of the chat: fileId → parentId. */
-  const driveUploads = new Map();
-
   r.post(
     '/api/groups/:gid/uploads',
     wrap((req, res) => {
@@ -234,9 +251,7 @@ export function chatRoutes({ store, files, hub, identity, config }) {
         // The teacher keeps adding material after the course ends, so no assertOpen here.
         if (!isAdmin) throw new HttpError(403, '只有講師可以放檔案到課程資料夾');
         const parent = driveParent(store, gid, parentId);
-        const up = files.startUpload({ gid, mid: member.id, ...input });
-        driveUploads.set(up.id, parent);
-        return res.status(201).json(up);
+        return res.status(201).json(files.startUpload({ gid, mid: member.id, ...input, dest, parentId: parent }));
       }
       assertOpen(group);
       res.status(201).json(files.startUpload({ gid, mid: member.id, ...input }));
@@ -248,6 +263,16 @@ export function chatRoutes({ store, files, hub, identity, config }) {
     if (!row || row.status !== 'uploading') throw new HttpError(404, '找不到上傳工作');
     return { row, ...identity(req, row.group_id) };
   }
+
+  // Resuming after a dropped connection or a server restart: which chunks are already here.
+  r.get(
+    '/api/uploads/:id',
+    wrap((req, res) => {
+      const { row, member } = uploadOwner(req);
+      const { id, chunkSize, chunks, received } = files.uploadStatus(row.id, member.id);
+      res.json({ id, chunkSize, chunks, received });
+    }),
+  );
 
   r.put(
     '/api/uploads/:id/:index',
@@ -271,10 +296,9 @@ export function chatRoutes({ store, files, hub, identity, config }) {
     wrap(async (req, res) => {
       const { row, member, group } = uploadOwner(req);
       const input = parse(CompleteIn, req.body);
-      if (driveUploads.has(row.id)) {
-        const parent = driveUploads.get(row.id);
+      const { dest, parentId: parent } = files.uploadStatus(row.id, member.id);
+      if (dest === 'drive') {
         const ready = await files.completeUpload(row.id, member.id, input);
-        driveUploads.delete(row.id);
         // The folder may have been deleted while the upload ran: fall back to the root.
         const stillThere = parent == null || store.getDriveItem(parent)?.kind === 'folder';
         const id = store.addDriveItem({
@@ -300,7 +324,6 @@ export function chatRoutes({ store, files, hub, identity, config }) {
     '/api/uploads/:id',
     wrap((req, res) => {
       const { row, member } = uploadOwner(req);
-      driveUploads.delete(row.id);
       res.json({ ok: files.cancelUpload(row.id, member.id) });
     }),
   );
@@ -377,6 +400,52 @@ export function publicRoutes({ store, hub, identity }) {
     }),
   );
 
+  // 在其他裝置登入: a signed-in device shows a 6-digit code; entering it on the join page adds a
+  // sign-in for the same member. The iPhone home-screen app keeps its own storage apart from
+  // Safari, so without this a student who joined in Safari would show up twice under one name.
+  const LINK_TTL_MS = 10 * 60 * 1000;
+  const linkCodes = new Map(); // code -> { mid, gid, exp }
+  const linkLimit = rateLimiter({ windowMs: 10 * 60 * 1000, max: 30 });
+
+  r.post(
+    '/api/link-code',
+    wrap((req, res) => {
+      const { member } = identity(req, null);
+      const now = Date.now();
+      for (const [c, v] of linkCodes) if (v.exp <= now || v.mid === member.id) linkCodes.delete(c);
+      let code;
+      do code = String(crypto.randomInt(1_000_000)).padStart(6, '0');
+      while (linkCodes.has(code));
+      linkCodes.set(code, { mid: member.id, gid: member.gid, exp: now + LINK_TTL_MS });
+      res.status(201).json({ code, expiresAt: now + LINK_TTL_MS });
+    }),
+  );
+
+  const LinkIn = z.object({
+    code: z.string().min(1, '請輸入群組代碼'),
+    linkCode: z.string().trim().regex(/^\d{6}$/, '請輸入 6 位數字的號碼'),
+  });
+
+  r.post(
+    '/api/link',
+    wrap((req, res) => {
+      const input = parse(LinkIn, req.body);
+      const group = findGroup(req, input.code);
+      const ip = clientIp(req);
+      if (linkLimit.blocked(ip)) throw new HttpError(429, '號碼輸入錯誤太多次，請 10 分鐘後再試');
+      const entry = linkCodes.get(input.linkCode);
+      const member = entry && entry.gid === group.id && entry.exp > Date.now() ? store.getMember(entry.mid) : null;
+      if (!member || member.kicked) {
+        linkLimit.fail(ip);
+        throw new HttpError(403, '號碼不正確或已過期，請在已加入的裝置重新產生');
+      }
+      linkCodes.delete(input.linkCode);
+      const token = crypto.randomBytes(24).toString('base64url');
+      store.addToken(member.id, hashToken(token));
+      res.status(201).json({ token, member: { id: member.id, name: member.name, role: member.role }, group: studentGroupView(group) });
+    }),
+  );
+
   r.get(
     '/api/me',
     wrap((req, res) => {
@@ -385,14 +454,16 @@ export function publicRoutes({ store, hub, identity }) {
     }),
   );
 
-  // "登出這台裝置"：revokes the token so a public PC can't be reused under this name.
+  // "登出這台裝置"：revokes this device's token so a public PC can't be reused under this name;
+  // the student's other devices stay signed in.
   r.post(
     '/api/logout',
     wrap((req, res) => {
       if (bearerToken(req)) {
-        const { member } = identity(req, null);
-        store.revokeToken(member.id);
-        hub.kickMember(member.id);
+        identity(req, null);
+        const hash = hashToken(bearerToken(req));
+        store.revokeToken(hash);
+        hub.kickToken(hash);
       }
       res.json({ ok: true });
     }),
@@ -643,12 +714,12 @@ export function adminRoutes({ config, store, files, hub, summary }) {
     wrap((req, res) => {
       const item = driveItemOf(req);
       const input = parse(z.object({ name: DriveName.optional(), parentId: z.number().int().positive().nullable().optional() }), req.body);
+      if (store.isSyncLocked(item.id)) throw new HttpError(409, SYNCED_ITEM);
       if (input.parentId !== undefined && input.parentId !== item.parentId) {
-        const target = driveParent(store, item.gid, input.parentId);
-        if (target != null && store.driveSubtree(item.id).includes(target)) {
+        if (input.parentId != null && store.driveSubtree(item.id).includes(input.parentId)) {
           throw new HttpError(400, '不能把資料夾移到它自己裡面');
         }
-        store.moveDriveItem(item.id, target);
+        store.moveDriveItem(item.id, driveParent(store, item.gid, input.parentId));
       }
       if (input.name) store.renameDriveItem(item.id, input.name);
       driveChanged(item.gid);
@@ -662,6 +733,7 @@ export function adminRoutes({ config, store, files, hub, summary }) {
     '/api/admin/drive/:id',
     wrap((req, res) => {
       const item = driveItemOf(req);
+      if (store.isSyncLocked(item.id)) throw new HttpError(409, SYNCED_ITEM);
       const orphans = store.deleteDriveItem(item.id);
       for (const f of orphans) hub.forgetFile(f.id);
       files.deleteFiles(orphans);
@@ -696,7 +768,7 @@ export function adminRoutes({ config, store, files, hub, summary }) {
       parentId: driveParent(store, g.id, parentId),
       paths,
     });
-    if (result.added || result.skipped.length < paths.length) driveChanged(g.id);
+    if (result.added || result.synced || result.skipped.length < paths.length) driveChanged(g.id);
     return result;
   }
 
@@ -732,19 +804,66 @@ export function adminRoutes({ config, store, files, hub, summary }) {
     }),
   );
 
+  // A file linked from this PC has no thumbnail (the server can't decode images or video), so
+  // the teacher's console makes one in the browser afterwards and stores it here.
+  const thumbBroadcast = new Map(); // gid → timer: a folder of photos refreshes clients every 2 s, not per photo
+  r.put(
+    '/api/admin/files/:id/thumb',
+    wrap(async (req, res) => {
+      const row = store.getFileRow(String(req.params.id));
+      if (!row || row.status !== 'ready') throw new HttpError(404, '找不到檔案');
+      const meta = parse(
+        z.object({
+          thumb: z.string().max(800000),
+          width: z.number().nullable().optional(),
+          height: z.number().nullable().optional(),
+          duration: z.number().nullable().optional(),
+        }),
+        req.body,
+      );
+      const saved = await files.saveThumb(row.id, meta);
+      const gid = row.group_id;
+      if (!thumbBroadcast.has(gid)) {
+        thumbBroadcast.set(
+          gid,
+          setTimeout(() => {
+            thumbBroadcast.delete(gid);
+            driveChanged(gid);
+          }, 2000).unref(),
+        );
+      }
+      res.json({ thumb: fileJson(saved).thumb });
+    }),
+  );
+
   const SUMMARY_FOLDER = '課程整理';
 
+  /** The finished handout as a file record: a link to exports/…/課程整理.html, re-hashed if the export is redone. */
+  async function linkSummary(g) {
+    const job = summary.status(g.id);
+    if (job?.state !== 'done' || !fs.existsSync(job.file)) throw new HttpError(409, '請先完成課程整理');
+    const teacher = store.teacherOf(g.id);
+    const f = await files.linkFile({ gid: g.id, mid: teacher.id, src: job.file, name: `${g.name}_課程整理.html` });
+    return { f, teacher };
+  }
+
+  // The teacher reads what the AI wrote before anyone else sees it: same file and page students
+  // would open, but nothing is posted or put in the course folder.
+  r.post(
+    '/api/admin/groups/:gid/summary/preview',
+    wrap(async (req, res) => {
+      const { f } = await linkSummary(gidOf(req));
+      res.json({ view: `/v/${f.id}.${f.ext}` });
+    }),
+  );
+
   // Put the exported handout into the course folder (default) or post it in the chat.
-  // Either way it is a link to exports/…/課程整理.html, re-hashed if the export is redone.
   r.post(
     '/api/admin/groups/:gid/summary/share',
     wrap(async (req, res) => {
       const g = gidOf(req);
       const { target } = parse(z.object({ target: z.enum(['drive', 'chat']).optional().default('drive') }), req.body);
-      const job = summary.status(g.id);
-      if (job?.state !== 'done' || !fs.existsSync(job.file)) throw new HttpError(409, '請先完成課程整理');
-      const teacher = store.teacherOf(g.id);
-      const f = await files.linkFile({ gid: g.id, mid: teacher.id, src: job.file, name: `${g.name}_課程整理.html` });
+      const { f, teacher } = await linkSummary(g);
       if (target === 'drive') {
         const folder =
           store.findDriveFolder(g.id, null, SUMMARY_FOLDER) ??

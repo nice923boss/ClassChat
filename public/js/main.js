@@ -1,11 +1,11 @@
 // Entry point. The admin listener (this PC) gets the teacher console; the public listener
 // (Cloudflare Tunnel) gets the student flow: /CODE → join page → chat.
 import { get, post, setToken, setUnauthorizedHandler, loadToken, forgetToken, ApiError } from './api.js';
-import { renderCodeEntry, renderJoin, renderLost } from './join.js';
+import { renderCodeEntry, renderJoin, renderLost, linkCodeDialog } from './join.js';
 import { openChat } from './chat.js';
 import { renderAdmin } from './admin.js';
 import { h, clear, iconBtn, showMenu, confirmDialog, toastError, credit } from './ui.js';
-import { initPwa, canInstall, install, installBar } from './pwa.js';
+import { initPwa, canInstall, install, installBar, setDeviceLink } from './pwa.js';
 
 const app = document.getElementById('app');
 const CODE_PATH = /^\/([2-9A-Za-z]{4})\/?$/;
@@ -80,9 +80,11 @@ function enter(code, group) {
   const main = h('div.main');
   clear(app, h('div.shell.single', installBar(), main, credit()));
 
+  setDeviceLink(linkCodeDialog);
   const signedOut = (title, message) => {
     chat?.destroy();
     chat = null;
+    setDeviceLink(null);
     forgetToken(code);
     setToken(null);
     renderLost(app, { title, message, action: { label: '重新加入', onClick: () => student(code) } });
@@ -92,7 +94,7 @@ function enter(code, group) {
   const logout = async () => {
     const ok = await confirmDialog({
       title: '登出這台裝置',
-      message: '登出後，這台電腦就不能再用你的名字發言。之後可以用同一個網址重新加入。',
+      message: '登出後，這台裝置就不能再用你的名字發言，其他已登入的裝置不受影響。之後想在這台裝置回來，用其他裝置的「在其他裝置登入」號碼即可；重新填名字加入會變成另一位成員。',
       ok: '登出',
       danger: true,
     });
@@ -112,6 +114,7 @@ function enter(code, group) {
       iconBtn('more', '更多', (e) =>
         showMenu(e.currentTarget, [
           canInstall() ? { label: '安裝成 App（沒有網址列）', icon: 'download', onClick: () => install() } : null,
+          { label: '在其他裝置登入', icon: 'link', onClick: linkCodeDialog },
           { label: '登出這台裝置', icon: 'logout', danger: true, onClick: logout },
         ]),
       ),
@@ -120,10 +123,11 @@ function enter(code, group) {
       if (code4xxx === 4004) {
         chat?.destroy();
         chat = null;
+        setDeviceLink(null);
         forgetToken(code);
         renderLost(app, { title: '群組已刪除', message: '講師已經刪除這個課程群組。' });
       } else {
-        signedOut('你已離開群組', '你可能已被講師移出群組，或已在其他地方登出。如需重新加入，請聯絡講師。');
+        signedOut('你已離開群組', '你可能已被講師移出群組，或已在這個瀏覽器的其他分頁登出。如需重新加入，請聯絡講師。');
       }
     },
   });

@@ -4,7 +4,9 @@
 // - The server always runs alongside as an HTTP Range fallback, pulling pieces from the far end
 //   while peers fill from the front, so a download never waits on a slow or missing peer.
 // - No STUN/TURN servers are configured: only host candidates, so peers connect inside one LAN.
-// - Downloaders and uploaders keep their copy in memory and seed it until the page closes.
+// - Downloaded pieces go to the origin private file system (OPFS) when the browser can write there,
+//   so a large video does not sit in a phone's memory; otherwise they stay in memory.
+// - Downloaders and uploaders seed their copy until they leave the group or close the page.
 // - The teacher's browser runs on the server PC and seeds any file of the open group from localhost.
 import { get } from './api.js';
 import { h, icon, fmtSize, toast } from './ui.js';
@@ -31,6 +33,94 @@ function saveBlob(blob, name) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Where the pieces of one download live. Each download gets its own OPFS folder of 1 MB files,
+// guarded by a Web Lock while this page uses it; folders whose lock nobody holds (left by a closed
+// tab) are swept when a group opens. Browsers without OPFS writes (Safari before 26, Firefox
+// private windows) or a full disk keep the pieces in memory instead.
+// ---------------------------------------------------------------------------------------------
+const DISK_DIR = 'cc-downloads';
+const LOCK_PREFIX = 'cc-download:';
+const KEEP_AFTER_LEAVE_MS = 60_000; // a save started just before leaving still reads these files
+
+const canUseDisk = () =>
+  typeof navigator.storage?.getDirectory === 'function' &&
+  typeof globalThis.FileSystemFileHandle?.prototype.createWritable === 'function' &&
+  typeof navigator.locks?.request === 'function';
+
+async function downloadsDir() {
+  const root = await navigator.storage.getDirectory();
+  return root.getDirectoryHandle(DISK_DIR, { create: true });
+}
+
+/** Removes download folders that no open page is using. */
+async function sweepDisk() {
+  if (!canUseDisk()) return;
+  try {
+    const held = new Set((await navigator.locks.query()).held.map((l) => l.name));
+    const dir = await downloadsDir();
+    const names = [];
+    for await (const name of dir.keys()) names.push(name);
+    for (const name of names) {
+      if (!held.has(LOCK_PREFIX + name)) await dir.removeEntry(name, { recursive: true }).catch(() => {});
+    }
+  } catch {
+    /* storage not available in this window: nothing was written either */
+  }
+}
+
+class PieceStore {
+  constructor(fid) {
+    this.name = `${Date.now()}-${fid}`;
+    this.onDisk = canUseDisk();
+    this.unlock = null;
+    this.ready = this.onDisk ? this.open() : Promise.resolve(null);
+  }
+
+  async open() {
+    try {
+      // Lock first, so another tab's sweep cannot remove the folder between creating and locking.
+      await new Promise((locked, failed) => {
+        navigator.locks
+          .request(LOCK_PREFIX + this.name, () => {
+            locked();
+            return new Promise((release) => {
+              this.unlock = release;
+            });
+          })
+          .catch(failed);
+      });
+      return await (await downloadsDir()).getDirectoryHandle(this.name, { create: true });
+    } catch {
+      this.unlock?.();
+      return null;
+    }
+  }
+
+  /** Keeps piece i; resolves to a Blob (a file on disk when possible) holding its bytes. */
+  async put(i, buf) {
+    const dir = this.onDisk && (await this.ready);
+    if (dir) {
+      try {
+        const handle = await dir.getFileHandle(`p${i}`, { create: true });
+        const out = await handle.createWritable();
+        await out.write(buf);
+        await out.close();
+        return await handle.getFile();
+      } catch {
+        this.onDisk = false; // quota reached or storage blocked: keep the remaining pieces in memory
+      }
+    }
+    return new Blob([buf]);
+  }
+
+  async remove() {
+    const dir = await this.ready;
+    if (dir) await (await downloadsDir()).removeEntry(this.name, { recursive: true }).catch(() => {});
+    this.unlock?.();
+  }
 }
 
 /** Direct server download with the original filename (Content-Disposition: attachment). */
@@ -273,6 +363,7 @@ class Task {
     this.n = meta.pieces.length;
     this.state = new Uint8Array(this.n); // 0 missing, 1 in flight, 2 done
     this.blobs = new Array(this.n);
+    this.pieces = new PieceStore(meta.id);
     this.doneCount = 0;
     this.bytesP2p = 0;
     this.bytesSrv = 0;
@@ -316,10 +407,13 @@ class Task {
     return hex(await crypto.subtle.digest('SHA-256', buf)) === this.meta.pieces[i];
   }
 
-  store(i, buf, viaPeer) {
+  /** The piece stays "in flight" until it is written, so peers are never offered half a piece. */
+  async store(i, buf, viaPeer) {
+    if (this.finished || this.state[i] === 2) return;
+    const blob = await this.pieces.put(i, buf);
     if (this.finished || this.state[i] === 2) return;
     this.state[i] = 2;
-    this.blobs[i] = new Blob([buf]);
+    this.blobs[i] = blob;
     this.doneCount += 1;
     if (viaPeer) this.bytesP2p += buf.byteLength;
     else this.bytesSrv += buf.byteLength;
@@ -347,7 +441,7 @@ class Task {
         const buf = await res.arrayBuffer();
         if (!(await this.verify(i, buf))) throw new Error('驗證失敗');
         failures = 0;
-        this.store(i, buf, false);
+        await this.store(i, buf, false);
       } catch (err) {
         if (this.state[i] === 1) this.state[i] = 0;
         if (this.finished) return;
@@ -395,7 +489,7 @@ class Task {
           peer.close('資料驗證失敗');
           throw new Error('bad piece');
         }
-        this.store(i, buf, true);
+        await this.store(i, buf, true);
       }
     } catch {
       this.failedPeers.set(id, Date.now() + PEER_RETRY_AFTER_MS);
@@ -411,7 +505,7 @@ class Task {
     const blob = new Blob(this.blobs, { type: this.meta.mime || 'application/octet-stream' });
     this.blobs = null;
     saveBlob(blob, this.meta.name);
-    this.swarm.addSeed(this.meta.id, blob, this.meta);
+    this.swarm.addSeed(this.meta.id, blob, this.meta, this.pieces);
     this.ui.done();
     this.resolve(blob);
   }
@@ -420,6 +514,8 @@ class Task {
     if (this.finished) return;
     this.finished = true;
     this.stop();
+    this.blobs = null;
+    this.pieces.remove();
     this.swarm.send({ t: 'drop', f: this.meta.id });
     this.ui.failed(err.message);
     this.reject(err);
@@ -508,6 +604,7 @@ class Tray {
 // Swarm: owns peers, tasks and seeds for one open group.
 // ---------------------------------------------------------------------------------------------
 export function createSwarm({ gid, isTeacher }) {
+  if (!isTeacher) sweepDisk();
   const swarm = {
     gid,
     isTeacher,
@@ -605,8 +702,8 @@ export function createSwarm({ gid, isTeacher }) {
       return null;
     },
 
-    addSeed(fid, blob, meta = null) {
-      swarm.seeds.set(fid, { blob, meta });
+    addSeed(fid, blob, meta = null, pieces = null) {
+      swarm.seeds.set(fid, { blob, meta, pieces });
       swarm.send({ t: 'have', f: fid, done: true });
     },
 
@@ -643,6 +740,8 @@ export function createSwarm({ gid, isTeacher }) {
     close() {
       for (const t of [...swarm.tasks.values()]) t.cancel();
       for (const p of [...swarm.peers.values()]) p.close();
+      const stores = [...swarm.seeds.values()].map((s) => s.pieces).filter(Boolean);
+      if (stores.length) setTimeout(() => stores.forEach((s) => s.remove()), KEEP_AFTER_LEAVE_MS);
       swarm.seeds.clear();
       swarm.metaCache.clear();
       swarm.sendFn = () => false;

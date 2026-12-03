@@ -11,6 +11,8 @@ import { loadConfig, getPublicUrl, readLlmDefaults } from './config.js';
 import { openStore } from './db.js';
 import { adminGuard, requireJsonBody, adminIdentity, tokenIdentity, HttpError } from './auth.js';
 import { createFileService } from './files.js';
+import { createZipService } from './zip.js';
+import { createSyncService } from './sync.js';
 import { createHub } from './hub.js';
 import { chatRoutes, publicRoutes, adminRoutes, wrap } from './routes.js';
 import { createSummaryService } from './summary/index.js';
@@ -54,7 +56,7 @@ function errorHandler(err, req, res, _next) {
   res.status(500).json({ error: '伺服器發生錯誤，請稍後再試' });
 }
 
-function buildApp({ mode, config, store, files, hub, summary }) {
+function buildApp({ mode, config, store, files, zips, hub, summary, sync }) {
   const app = express();
   app.disable('x-powered-by');
   app.set('etag', false);
@@ -64,17 +66,19 @@ function buildApp({ mode, config, store, files, hub, summary }) {
   // File routes first: they must not get the page CSP (they carry their own sandbox CSP).
   app.get('/f/:name', wrap(files.serveFile));
   app.get('/v/:name', wrap(files.serveView));
+  app.get('/p/:fid/:iid/*', wrap(files.serveSite));
   app.get('/t/:name', files.serveThumb);
+  app.get('/z/:ticket', wrap(zips.serve));
 
   app.use('/api', express.json({ limit: '1mb' }), jsonUnlessChunk);
   app.get('/api/mode', (req, res) => res.json({ mode, publicUrl: isAdmin ? getPublicUrl(config) : undefined }));
   if (isAdmin) {
     app.use(adminRoutes({ config, store, files, hub, summary }));
-    app.use(chatRoutes({ store, files, hub, config, identity: adminIdentity(store) }));
+    app.use(chatRoutes({ store, files, zips, hub, sync, config, identity: adminIdentity(store) }));
   } else {
     const identity = tokenIdentity(store);
     app.use(publicRoutes({ store, hub, identity }));
-    app.use(chatRoutes({ store, files, hub, config, identity }));
+    app.use(chatRoutes({ store, files, zips, hub, sync, config, identity }));
   }
   app.use('/api', (req, res) => res.status(404).json({ error: '找不到這個 API' }));
   if (isAdmin) {
@@ -125,8 +129,11 @@ export async function startServer(overrides = {}) {
   // A linked original was edited on this PC: peers must not keep serving the old pieces.
   files.onFileChanged((id) => hub.forgetFile(id));
   const summary = createSummaryService({ config, store, files });
+  const zips = createZipService({ store, files });
+  // Folders linked from this PC keep following it (new, edited and deleted files).
+  const sync = createSyncService({ store, files, hub });
 
-  const deps = { config, store, files, hub, summary };
+  const deps = { config, store, files, zips, hub, summary, sync };
   const adminServer = http.createServer(buildApp({ ...deps, mode: 'admin' }));
   const publicServer = http.createServer(buildApp({ ...deps, mode: 'public' }));
   hub.attach(adminServer, true);
@@ -141,12 +148,13 @@ export async function startServer(overrides = {}) {
 
   async function close() {
     hub.closeAll();
+    await sync.stop();
     await Promise.all([adminServer, publicServer].map((s) => new Promise((r) => s.close(() => r()))));
     adminServer.closeAllConnections?.();
     publicServer.closeAllConnections?.();
     store.close?.();
   }
-  return { config, store, files, hub, summary, adminPort, publicPort, close };
+  return { config, store, files, hub, summary, sync, adminPort, publicPort, close };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

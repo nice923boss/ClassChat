@@ -5,7 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { HttpError } from './auth.js';
 import { log } from './log.js';
-import { VIEW_EXTS } from './db.js';
+import { SITE_EXTS, VIEW_EXTS } from './db.js';
 
 // Served inline; everything else is forced to download (an uploaded .html/.svg must never
 // run on our origin). All responses also carry CSP sandbox + nosniff.
@@ -34,6 +34,7 @@ const FILE_NAME_RE = /^([A-Za-z0-9_-]{16})\.([a-z0-9]{1,8})$/;
 // The CSP sandbox without allow-same-origin gives the page an opaque origin, so its scripts
 // cannot read our localStorage token, call our API with credentials, or open our admin WS.
 const VIEW_MAX = 20 * 1024 * 1024;
+const SUMMARY_MARK = Buffer.from('<meta name="generator" content="ClassChat course summary');
 const VIEW_CSP =
   'sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads';
 
@@ -105,6 +106,17 @@ const MIME_BY_EXT = {
   wav: 'audio/wav',
   pdf: 'application/pdf',
   html: 'text/html',
+  css: 'text/css',
+  js: 'text/javascript',
+  mjs: 'text/javascript',
+  wasm: 'application/wasm',
+  xml: 'application/xml',
+  vtt: 'text/vtt',
+  woff: 'font/woff',
+  woff2: 'font/woff2',
+  ttf: 'font/ttf',
+  otf: 'font/otf',
+  ico: 'image/x-icon',
   htm: 'text/html',
   txt: 'text/plain',
   md: 'text/markdown',
@@ -119,9 +131,9 @@ const MIME_BY_EXT = {
 export const mimeForExt = (ext) => MIME_BY_EXT[ext] ?? 'application/octet-stream';
 
 // Skipped when linking a whole folder.
-const JUNK_NAME = /^(\.|~\$|desktop\.ini$|thumbs\.db$|\$recycle\.bin$|system volume information$)/i;
-const LINK_MAX_FILES = 1000;
-const LINK_MAX_DEPTH = 10;
+export const JUNK_NAME = /^(\.|~\$|desktop\.ini$|thumbs\.db$|\$recycle\.bin$|system volume information$)/i;
+export const LINK_MAX_FILES = 1000;
+export const LINK_MAX_DEPTH = 10;
 
 export function safeMime(mime) {
   const m = String(mime ?? '').toLowerCase().trim();
@@ -135,7 +147,7 @@ export function kindForMime(mime) {
   return 'file';
 }
 
-function contentDisposition(type, name) {
+export function contentDisposition(type, name) {
   const ascii = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
   return `${type}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
 }
@@ -151,11 +163,25 @@ export function decodeThumb(dataUrl, maxBytes) {
   return buf;
 }
 
+const num = (v, max) => (Number.isFinite(Number(v)) && Number(v) > 0 && Number(v) < max ? Number(v) : null);
+
+/** Width, height and duration as the browser measured them; implausible values are dropped. */
+function mediaMeta(meta) {
+  return {
+    width: num(meta.width, 100000) && Math.round(meta.width),
+    height: num(meta.height, 100000) && Math.round(meta.height),
+    duration: num(meta.duration, 864000),
+  };
+}
+
 export function createFileService({ config, store }) {
   fs.mkdirSync(config.filesDir, { recursive: true });
   fs.mkdirSync(config.thumbsDir, { recursive: true });
 
-  /** In-flight uploads: fileId → { gid, mid, size, chunks, received:Set } (memory only). */
+  /**
+   * In-flight uploads: fileId → { gid, mid, size, ext, chunkSize, chunks, dest, parentId, received:Set }.
+   * A cache of the upload_jobs/upload_parts rows, rebuilt from them after a restart.
+   */
   const uploads = new Map();
   const refreshing = new Map(); // fileId → Promise (one re-hash at a time per linked file)
   let onChanged = () => {};
@@ -175,8 +201,9 @@ export function createFileService({ config, store }) {
     removeFromDisk(f.id, f.ext);
     store.deleteFileRow(f.id);
   }
+  store.dropOrphanUploadJobs();
 
-  function startUpload({ gid, mid, name, size, mime }) {
+  function startUpload({ gid, mid, name, size, mime, dest = 'chat', parentId = null }) {
     const n = Number(size);
     if (!Number.isSafeInteger(n) || n <= 0) throw new HttpError(400, '檔案大小不正確');
     if (n > config.maxFileSize) {
@@ -191,26 +218,66 @@ export function createFileService({ config, store }) {
     } finally {
       fs.closeSync(fd);
     }
-    const chunks = Math.ceil(n / config.chunkSize);
-    uploads.set(row.id, { gid, mid, size: n, ext, chunks, received: new Set() });
-    return { id: row.id, chunkSize: config.chunkSize, chunks };
+    const chunkSize = config.chunkSize;
+    store.addUploadJob({ fileId: row.id, chunkSize, dest, parentId });
+    const chunks = Math.ceil(n / chunkSize);
+    uploads.set(row.id, { gid, mid, size: n, ext, chunkSize, chunks, dest, parentId, received: new Set() });
+    return { id: row.id, chunkSize, chunks, received: [] };
+  }
+
+  /** The upload owned by member mid, from memory or (after a restart) from the database. */
+  function job(id, mid) {
+    let u = uploads.get(id);
+    if (!u) {
+      const row = store.getFileRow(id);
+      const saved = row?.status === 'uploading' ? store.uploadJob(id) : null;
+      if (!saved) throw new HttpError(404, '找不到上傳工作');
+      const { chunkSize, dest, parentId, received } = saved;
+      u = {
+        gid: row.group_id,
+        mid: row.member_id,
+        size: row.size,
+        ext: row.ext,
+        chunkSize,
+        chunks: Math.ceil(row.size / chunkSize),
+        dest,
+        parentId,
+        received: new Set(received),
+      };
+      uploads.set(id, u);
+    }
+    if (u.mid !== mid) throw new HttpError(404, '找不到上傳工作');
+    return u;
+  }
+
+  /** For resuming: which chunks the server already has. */
+  function uploadStatus(id, mid) {
+    const u = job(id, mid);
+    return {
+      id,
+      chunkSize: u.chunkSize,
+      chunks: u.chunks,
+      received: [...u.received].sort((a, b) => a - b),
+      dest: u.dest,
+      parentId: u.parentId,
+    };
   }
 
   async function writeChunk(id, index, body, mid) {
-    const u = uploads.get(id);
-    if (!u || u.mid !== mid) throw new HttpError(404, '找不到上傳工作');
+    const u = job(id, mid);
     const i = Number(index);
     if (!Number.isInteger(i) || i < 0 || i >= u.chunks) throw new HttpError(400, '分段編號不正確');
-    const expected = i < u.chunks - 1 ? config.chunkSize : u.size - config.chunkSize * (u.chunks - 1);
+    const expected = i < u.chunks - 1 ? u.chunkSize : u.size - u.chunkSize * (u.chunks - 1);
     if (!Buffer.isBuffer(body) || body.length !== expected) {
       throw new HttpError(400, `分段大小不符（收到 ${body?.length ?? 0}，應為 ${expected}）`);
     }
     const fh = await fsp.open(filePath(id, u.ext), 'r+');
     try {
-      await fh.write(body, 0, body.length, i * config.chunkSize);
+      await fh.write(body, 0, body.length, i * u.chunkSize);
     } finally {
       await fh.close();
     }
+    store.addUploadPart(id, i);
     u.received.add(i);
     return { received: u.received.size, chunks: u.chunks };
   }
@@ -240,21 +307,13 @@ export function createFileService({ config, store }) {
   }
 
   async function completeUpload(id, mid, meta = {}) {
-    const u = uploads.get(id);
-    if (!u || u.mid !== mid) throw new HttpError(404, '找不到上傳工作');
+    const u = job(id, mid);
     if (u.received.size !== u.chunks) throw new HttpError(409, `尚有 ${u.chunks - u.received.size} 段未上傳`);
     const { sha256, pieces } = await hashPieces(filePath(id, u.ext), u.size);
     const thumb = decodeThumb(meta.thumb, config.maxThumbBytes);
     if (thumb) await fsp.writeFile(thumbPath(id), thumb);
-    const num = (v, max) => (Number.isFinite(Number(v)) && Number(v) > 0 && Number(v) < max ? Number(v) : null);
-    const row = store.markFileReady(id, {
-      sha256,
-      pieces,
-      hasThumb: !!thumb,
-      width: num(meta.width, 100000) && Math.round(meta.width),
-      height: num(meta.height, 100000) && Math.round(meta.height),
-      duration: num(meta.duration, 864000),
-    });
+    const row = store.markFileReady(id, { sha256, pieces, hasThumb: !!thumb, ...mediaMeta(meta) });
+    store.dropUploadJob(id);
     uploads.delete(id);
     return row;
   }
@@ -293,13 +352,15 @@ export function createFileService({ config, store }) {
   }
 
   /**
-   * Link files and folders (recursively, mirrored as drive folders) under parentId.
-   * Returns { added, skipped:[{path, reason}] }; one bad file never aborts the rest.
+   * Link files and folders (recursively, mirrored as drive folders) under parentId. Each folder
+   * is recorded in drive_sync so the sync service keeps it in step with the PC afterwards.
+   * Returns { added, synced, skipped:[{path, reason}] }; one bad file never aborts the rest.
    */
   async function linkPaths({ gid, mid, parentId, paths }) {
     const skipped = [];
     let added = 0;
-    async function visit(p, parent, depth) {
+    let synced = 0;
+    async function visit(p, parent, depth, rootId = null) {
       let st;
       try {
         st = await fsp.stat(p);
@@ -313,10 +374,17 @@ export function createFileService({ config, store }) {
           return;
         }
         const name = path.basename(p) || p;
+        // Linking the same folder again reuses it; a same-named folder synced elsewhere does not.
+        const same = store.findDriveFolder(gid, parent, name);
+        const syncedTo = same == null ? null : store.driveSyncOf(same)?.srcPath;
         const folderId =
-          store.findDriveFolder(gid, parent, name) ?? store.addDriveItem({ gid, parentId: parent, kind: 'folder', name, mid });
+          same != null && (!syncedTo || syncedTo === p)
+            ? same
+            : store.addDriveItem({ gid, parentId: parent, kind: 'folder', name, mid });
+        store.setDriveSync({ folderId, gid, rootId: rootId ?? folderId, srcPath: p });
+        if (rootId == null) synced += 1;
         const entries = (await fsp.readdir(p)).filter((n) => !JUNK_NAME.test(n)).sort((a, b) => a.localeCompare(b, 'zh-Hant'));
-        for (const n of entries) await visit(path.join(p, n), folderId, depth + 1);
+        for (const n of entries) await visit(path.join(p, n), folderId, depth + 1, rootId ?? folderId);
         return;
       }
       if (added >= LINK_MAX_FILES) {
@@ -334,7 +402,7 @@ export function createFileService({ config, store }) {
       }
     }
     for (const p of paths) await visit(path.resolve(p), parentId, 0);
-    return { added, skipped };
+    return { added, synced, skipped };
   }
 
   /**
@@ -356,6 +424,7 @@ export function createFileService({ config, store }) {
         checkLinkSize(st.size);
         const { sha256, pieces } = await hashPieces(row.src_path, st.size);
         const updated = store.refreshFile(row.id, { size: st.size, sha256, pieces, mtime });
+        await fsp.rm(thumbPath(row.id), { force: true });
         log.info(`linked file changed, re-hashed: ${row.src_path}`);
         onChanged(row.id);
         return updated;
@@ -365,11 +434,20 @@ export function createFileService({ config, store }) {
     return { row: await refreshing.get(row.id), changed: true };
   }
 
+  /** A thumbnail the teacher's console made afterwards, for a linked image or video. */
+  async function saveThumb(id, meta = {}) {
+    const thumb = decodeThumb(meta.thumb, config.maxThumbBytes);
+    if (!thumb) throw new HttpError(400, '縮圖格式不正確');
+    await fsp.writeFile(thumbPath(id), thumb);
+    store.setFileThumb(id, mediaMeta(meta));
+    return store.getFileRow(id);
+  }
+
   function cancelUpload(id, mid) {
-    const u = uploads.get(id);
-    if (!u || u.mid !== mid) return false;
+    const u = job(id, mid);
     uploads.delete(id);
     removeFromDisk(id, u.ext);
+    store.dropUploadJob(id);
     store.deleteFileRow(id);
     return true;
   }
@@ -437,6 +515,71 @@ export function createFileService({ config, store }) {
     res.send(body);
   }
 
+  /**
+   * GET /p/:fid/:iid/<path> — a page in 課程資料夾 together with the files around it, so
+   * <link href="css/style.css"> and fetch('data.json') work. :fid is the page's own
+   * unguessable file id; <path> is looked up by name from the page's folder downwards only.
+   */
+  async function serveSite(req, res) {
+    const entry = /^\d+$/.test(req.params.iid) && store.getDriveItem(Number(req.params.iid));
+    const page = entry?.kind === 'file' && entry.fileId === req.params.fid && store.getFileRow(entry.fileId);
+    if (!page || !SITE_EXTS.has(page.ext)) return res.status(404).end();
+    const rel = req.params[0];
+    let cur = { kind: 'folder', id: entry.parentId };
+    for (const part of rel.split('/')) {
+      if (part === '') continue;
+      if (cur.kind !== 'folder' || part === '.' || part === '..') return res.status(404).end();
+      cur = store.driveChild(entry.gid, cur.id, part);
+      if (!cur) return res.status(404).end();
+    }
+    if (cur.kind === 'folder') {
+      // "第二頁/" → 第二頁/index.html, like any web server.
+      cur = store.driveChild(entry.gid, cur.id, 'index.html') ?? store.driveChild(entry.gid, cur.id, 'index.htm');
+      if (cur?.kind !== 'file') return res.status(404).end();
+      if (rel !== '' && !rel.endsWith('/')) {
+        // Without the slash, links inside that index page would resolve one folder too high.
+        const [p, qs] = req.originalUrl.split(/\?(.*)/s);
+        return res.redirect(302, `${p}/${qs ? `?${qs}` : ''}`);
+      }
+    } else if (rel.endsWith('/')) {
+      return res.status(404).end();
+    }
+    let row = store.getFileRow(cur.fileId);
+    if (!row || row.status !== 'ready') return res.status(404).end();
+    try {
+      ({ row } = await ensureFresh(row));
+    } catch (err) {
+      return res.status(err.status || 500).type('text/plain; charset=utf-8').send(err.message);
+    }
+    const headers = {
+      'Content-Security-Policy': VIEW_CSP,
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      // The page runs in an opaque (sandboxed) origin: fetch(), module scripts and fonts need this.
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'private, no-cache',
+    };
+    if (SITE_EXTS.has(row.ext)) {
+      if (row.size > VIEW_MAX) {
+        return res.status(413).type('text/plain; charset=utf-8').send('檔案太大，無法直接開啟，請改用下載。');
+      }
+      const raw = await fsp.readFile(pathOf(row));
+      // A course summary carries its own attachments and switches to the app's URLs only when
+      // opened on its own, so it is not served as part of the folder around it.
+      if (raw.includes(SUMMARY_MARK)) return res.redirect(302, `/v/${row.id}.${row.ext}`);
+      res.set({ ...headers, 'Content-Type': `text/html${isUtf8(raw) ? '; charset=utf-8' : ''}` });
+      return res.send(injectShim(raw));
+    }
+    res.sendFile(
+      pathOf(row),
+      { acceptRanges: true, cacheControl: false, headers: { ...headers, 'Content-Type': MIME_BY_EXT[row.ext] ?? row.mime } },
+      (err) => {
+        if (err && !res.headersSent) res.status(err.status || 500).end();
+        else if (err && err.code !== 'ECONNABORTED' && err.code !== 'ECONNRESET') log.warn('serveSite', row.id, err.message);
+      },
+    );
+  }
+
   function serveThumb(req, res) {
     const m = /^([A-Za-z0-9_-]{16})\.jpg$/.exec(req.params.name || '');
     const row = m && store.getFileRow(m[1]);
@@ -454,11 +597,13 @@ export function createFileService({ config, store }) {
 
   return {
     startUpload,
+    uploadStatus,
     writeChunk,
     completeUpload,
     linkFile,
     linkPaths,
     ensureFresh,
+    saveThumb,
     onFileChanged: (fn) => {
       onChanged = fn;
     },
@@ -466,6 +611,7 @@ export function createFileService({ config, store }) {
     deleteFiles,
     serveFile,
     serveView,
+    serveSite,
     serveThumb,
     pathOf,
     thumbPath,

@@ -129,7 +129,10 @@ export function renderAdmin(app) {
     }
     const next = { ...g };
     if (msg.online != null) next.online = msg.online;
-    if (msg.last != null) {
+    if (msg.unsent) {
+      next.last = msg.last;
+      next.messageCount = Math.max(0, (g.messageCount || 0) - 1);
+    } else if (msg.last != null) {
       next.last = msg.last;
       next.lastAt = msg.at;
       next.messageCount = (g.messageCount || 0) + 1;

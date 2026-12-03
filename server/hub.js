@@ -141,10 +141,12 @@ export function createHub({ config, store }) {
       }
     } else {
       const token = typeof msg.token === 'string' ? msg.token : '';
-      const member = token ? store.memberByToken(hashToken(token)) : null;
+      const hash = token ? hashToken(token) : null;
+      const member = hash ? store.memberByToken(hash) : null;
       if (!member || member.kicked || member.gid !== gid) return conn.ws.close(4001, 'unauthorized');
       conn.gid = gid;
       conn.member = member;
+      conn.tokenHash = hash;
       store.touchMember(member.id);
     }
     if (!rooms.has(conn.gid)) rooms.set(conn.gid, new Set());
@@ -246,6 +248,11 @@ export function createHub({ config, store }) {
     for (const conn of conns.values()) if (conn.member?.id === mid) conn.ws.close(4003, 'removed');
   }
 
+  /** One device signed out: close only the sockets opened with that token. */
+  function kickToken(hash) {
+    for (const conn of conns.values()) if (conn.tokenHash === hash) conn.ws.close(4003, 'removed');
+  }
+
   function closeAll() {
     closed = true;
     clearInterval(heartbeat);
@@ -261,6 +268,7 @@ export function createHub({ config, store }) {
     online,
     scheduleReads,
     kickMember,
+    kickToken,
     closeAll,
     forgetFile: (fid) => {
       fileGroup.delete(fid);

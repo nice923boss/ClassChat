@@ -98,6 +98,17 @@ svg.i { width: 22px; height: 22px; fill: currentColor; flex: none; }
 .lost img { width: 180px; }
 .lost h1 { font-size: 20px; margin: 8px 0; }
 .landing .credit { margin-top: 18px; align-self: stretch; }
+.center { text-align: center; }
+.text-btn {
+  border: 0; background: none; color: var(--green-d); font-size: 14px; padding: 12px 4px 4px;
+  text-decoration: underline; text-underline-offset: 3px; cursor: pointer;
+}
+.link-code {
+  text-align: center; font-size: clamp(28px, 10vw, 40px); font-weight: 700; letter-spacing: 6px; padding: 10px 0 2px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums; user-select: all;
+}
+.link-code.expired { color: var(--muted); text-decoration: line-through; }
 
 /* ---------- install as app ---------- */
 .install-box {
@@ -259,6 +270,10 @@ svg.i { width: 22px; height: 22px; fill: currentColor; flex: none; }
 @keyframes flash { 0%, 60% { box-shadow: 0 0 0 4px rgba(230, 162, 60, .6); } 100% { box-shadow: none; } }
 .uploading .bar { height: 5px; background: #e7e7e2; border-radius: 3px; overflow: hidden; margin-top: 6px; }
 .uploading .bar i { display: block; height: 100%; background: var(--green); width: 0; transition: width .2s; }
+.uploading.stalled .bar i { background: var(--warn); }
+.uploading .up-note { font-size: 12px; color: #b5761b; margin-top: 4px; }
+.uploading .acts { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
+.uploading .acts:empty, .uploading .up-note:empty { display: none; }
 .jump {
   position: absolute; right: 16px; bottom: 12px; border-radius: 999px; background: #fff; border: 1px solid var(--line);
   box-shadow: var(--shadow); padding: 6px 14px; font-size: 13px;
@@ -377,6 +392,7 @@ svg.i { width: 22px; height: 22px; fill: currentColor; flex: none; }
 /* ---------- summary ---------- */
 .summary-result { background: var(--green-l); border-radius: 12px; padding: 12px 14px; font-size: 14px; margin-bottom: 12px; }
 .summary-result ul { margin: 6px 0 0; padding-left: 20px; }
+.summary-preview { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-bottom: 10px; }
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; font-size: 14px; }
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; overflow-wrap: anywhere; }

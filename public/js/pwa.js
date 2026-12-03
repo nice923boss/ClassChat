@@ -7,6 +7,7 @@ import { h, clear, btn, iconBtn, dialog, toast } from './ui.js';
 const HINT_CLOSED_KEY = 'cc.installHintClosed';
 
 let deferredPrompt = null;
+let deviceLink = null; // set while a student is signed in: opens the one-time sign-in number
 const listeners = new Set();
 const notify = () => listeners.forEach((fn) => fn());
 
@@ -59,8 +60,14 @@ function iosSteps() {
       h('li', '往下找「加入主畫面」，再點「加入」。'),
       h('li', '之後從主畫面的圖示開啟，就不會有網址列。'),
     ),
-    h('p.muted.small', 'iPhone 的主畫面 App 跟 Safari 分開保存登入：第一次從主畫面開啟時，要再填一次名字加入。'),
+    h('p.muted.small', deviceLink
+      ? 'iPhone 的主畫面 App 跟 Safari 分開保存登入。從主畫面第一次開啟時，點「已經在其他裝置加入過？」，輸入這裡取得的登入號碼，就會是同一個你。'
+      : 'iPhone 的主畫面 App 跟 Safari 分開保存登入。建議先加入主畫面，再從主畫面的圖示開啟並填名字加入。'),
   );
+  if (deviceLink) {
+    const open = deviceLink;
+    d.foot.append(btn('取得登入號碼', () => { d.close(); open(); }));
+  }
   d.foot.append(btn('知道了', () => d.close(), 'primary'));
 }
 
@@ -119,6 +126,11 @@ export function installBar() {
   listeners.add(render);
   render();
   return bar;
+}
+
+/** While signed in, the iPhone steps offer the number that signs the home-screen app in. */
+export function setDeviceLink(fn) {
+  deviceLink = fn;
 }
 
 /** Re-renders whatever shows install UI when the browser starts or stops offering it. */

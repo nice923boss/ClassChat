@@ -1,6 +1,6 @@
 // Teacher-only dialogs: create / edit a course group, invite (QR + code), LLM settings, course summary.
 import { get, post, patch, put } from './api.js';
-import { h, clear, btn, toast, toastError, dialog, confirmDialog, copyText, fmtDate } from './ui.js';
+import { h, clear, btn, toast, toastError, dialog, confirmDialog, copyText, fmtDate, openView } from './ui.js';
 
 const field = (label, input, hint) => h('label.field', h('span', label), input, hint ? h('div.hint', hint) : null);
 
@@ -268,6 +268,10 @@ export async function summaryDialog(gid, ctx) {
           h('dt', '輸出位置'), h('dd', job.file || job.dir),
         ),
         job.warnings?.length ? h('ul', job.warnings.map((w) => h('li', w))) : null,
+      ),
+      h('div.summary-preview',
+        btn('預覽學員看到的網頁', () => call(async () => openView(await post(`/api/admin/groups/${gid}/summary/preview`))), '', 'open'),
+        h('span.muted.small', 'AI 可能寫錯或漏掉，分享前先看過一次。'),
       ),
       h('p.muted.small', '放到群組資料夾或傳到聊天室後，學員點開就能直接看網頁。也可以開啟輸出資料夾，把整個資料夾上傳到雲端硬碟。'),
     );

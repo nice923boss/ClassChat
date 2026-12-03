@@ -299,7 +299,7 @@ export function fileExt(name) {
   return m ? m[1].toUpperCase() : 'FILE';
 }
 
-/** Opens a sandboxed /v/ page (HTML, SVG) in a new tab, never on this origin's document. */
+/** Opens a sandboxed /v/ page (HTML, SVG), or /p/ for a page in 課程資料夾, in a new tab, never on this origin's document. */
 export function openView(file) {
   if (!file?.view) return;
   window.open(file.view, '_blank', 'noopener');
