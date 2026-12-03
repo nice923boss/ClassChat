@@ -91,7 +91,12 @@ export function openChat(container, { gid, isAdmin, headerActions, onBack, onGro
   const messagesEl = h('div.messages', moreEl, listEl, pendingEl);
   const jumpBtn = h('button.jump', { type: 'button', hidden: true, on: { click: () => scrollToBottom(true) } });
   const dropHint = h('div.drop-hint', { hidden: true }, '放開即可傳送檔案');
-  const composer = createComposer({ isAdmin, onSend: sendText, onFiles });
+  const composer = createComposer({
+    isAdmin,
+    onSend: sendText,
+    onFiles,
+    getMembers: () => (state?.members ?? []).filter((m) => m.id !== myId()),
+  });
   composer.el.hidden = true;
   const chatArea = h('div.pane', messagesEl, jumpBtn, dropHint);
   const chatPane = h('div.pane', chatArea, composer.el);
@@ -137,7 +142,10 @@ export function openChat(container, { gid, isAdmin, headerActions, onBack, onGro
   // ---------- message list ----------
   const view = createMessageView({
     myId,
+    isAdmin,
     isOpen,
+    memberNames: () => (state?.members ?? []).map((m) => m.name),
+    myName: () => state?.members.find((m) => m.id === myId())?.name ?? null,
     readLabel: (m) => {
       const n = readCount(reads, m.id);
       return n ? `已讀 ${n}` : '';
@@ -210,16 +218,14 @@ export function openChat(container, { gid, isAdmin, headerActions, onBack, onGro
     }
   }
 
+  /** Unsent or deleted: the message leaves the list for everyone, no "已收回訊息" left behind. */
   function markDeleted(id) {
     const e = entries.get(id);
-    if (!e || e.m.deleted) return;
-    const gone = { ...e.m, deleted: true, body: '', file: null };
-    messages = messages.map((x) => {
-      if (x.id === id) return gone;
-      if (x.replyTo === id && x.reply) return { ...x, reply: { ...x.reply, text: '（已收回的訊息）', thumb: null } };
-      return x;
-    });
-    if (gone.replyTo) bumpReplies(gone.replyTo, -1);
+    if (!e) return;
+    messages = messages
+      .filter((x) => x.id !== id)
+      .map((x) => (x.replyTo === id && x.reply ? { ...x, reply: { ...x.reply, text: '（已刪除的訊息）', thumb: null } } : x));
+    if (e.m.replyTo) bumpReplies(e.m.replyTo, -1);
     renderAll(true);
     if (e.m.file) filesChanged();
   }
@@ -237,6 +243,9 @@ export function openChat(container, { gid, isAdmin, headerActions, onBack, onGro
 
   // ---------- message actions ----------
   function menuItems(m) {
+    if (m.kind === 'system') {
+      return [isAdmin && { label: '刪除', icon: 'trash', danger: true, onClick: () => unsend(m, true) }];
+    }
     const f = m.file;
     const open = isOpen();
     return [
@@ -246,17 +255,18 @@ export function openChat(container, { gid, isAdmin, headerActions, onBack, onGro
       f && { label: '下載', icon: 'download', onClick: () => download(f) },
       isAdmin && { label: '設為公告', icon: 'megaphone', onClick: () => setAnnouncement(m.id) },
       isAdmin && f && { label: '存到課程資料夾', icon: 'folder', onClick: () => saveToDrive(m.id) },
-      ((m.mid === myId() && open) || isAdmin) && { label: '收回', icon: 'trash', danger: true, onClick: () => unsend(m) },
+      m.mid === myId() && (open || isAdmin) && { label: '收回', icon: 'trash', danger: true, onClick: () => unsend(m) },
+      isAdmin && m.mid !== myId() && { label: '刪除', icon: 'trash', danger: true, onClick: () => unsend(m, true) },
     ];
   }
 
-  async function unsend(m) {
-    const ok = await confirmDialog({
-      title: '收回訊息',
-      message: '確定收回這則訊息？群組裡的人會看到「已收回訊息」。',
-      ok: '收回',
-      danger: true,
-    });
+  /** remove = the teacher deletes someone else's message or a notice: it vanishes for everyone. */
+  async function unsend(m, remove = false) {
+    const ok = await confirmDialog(
+      remove
+        ? { title: '刪除訊息', message: '確定刪除這則訊息？所有人的聊天室都會移除它。', ok: '刪除', danger: true }
+        : { title: '收回訊息', message: '確定收回這則訊息？所有人的聊天室都會移除它。', ok: '收回', danger: true },
+    );
     if (!ok) return;
     try {
       await del(`/api/messages/${m.id}`);

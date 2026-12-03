@@ -25,6 +25,37 @@ export function readCount(sortedReads, id) {
   return sortedReads.length - lo;
 }
 
+const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+let mentionCache = { key: null, re: null };
+
+/** RegExp matching "@name" for the given member names, longest name first ("@小明明" before "@小明"). */
+function mentionRe(names) {
+  const key = names.join('\n');
+  if (mentionCache.key !== key) {
+    const sorted = [...names].filter(Boolean).sort((a, b) => b.length - a.length);
+    mentionCache = { key, re: sorted.length ? new RegExp(`@(${sorted.map(escRe).join('|')})`, 'g') : null };
+  }
+  return mentionCache.re;
+}
+
+/** Wraps "@成員名字" in the linkified text in a highlight; a mention of me stands out more. */
+function mentionify(parts, names, myName) {
+  const re = mentionRe(names);
+  if (!re) return parts;
+  return parts.flatMap((p) => {
+    if (typeof p !== 'string') return [p];
+    const out = [];
+    let last = 0;
+    for (const m of p.matchAll(re)) {
+      if (m.index > last) out.push(p.slice(last, m.index));
+      out.push(h('span.mention', { class: m[1] === myName ? 'me' : '' }, m[0]));
+      last = m.index + m[0].length;
+    }
+    if (last < p.length) out.push(p.slice(last));
+    return out;
+  });
+}
+
 export function emptyChat(isAdmin) {
   return h('div.chat-empty',
     h('img', { src: '/img/empty-chat.webp', alt: '' }),
@@ -83,6 +114,8 @@ export function createMessageView(ctx) {
     return prev.mid !== m.mid || m.at - prev.at > GROUP_GAP_MS || !sameDay(prev.at, m.at);
   }
 
+  const richText = (body) => mentionify(linkify(body), ctx.memberNames(), ctx.myName());
+
   function quoteEl(m) {
     if (!m.reply) return null;
     return h('div.quote', {
@@ -102,7 +135,7 @@ export function createMessageView(ctx) {
     entry.repliesBtn = repliesBtn;
     return h('div.prompt-card',
       h('div.ph', icon('bulb'), '講師提示詞'),
-      h('div.pb', linkify(m.body)),
+      h('div.pb', richText(m.body)),
       h('div.pf',
         btn('複製提示詞', () => copyText(m.body).catch(toastError), 'sm primary', 'copy'),
         ctx.isOpen() ? btn('回覆', () => ctx.onReply(m), 'sm', 'reply') : null,
@@ -114,7 +147,7 @@ export function createMessageView(ctx) {
   function contentFor(m, entry) {
     const f = m.file;
     if (m.kind === 'prompt') return promptCard(m, entry);
-    if (m.kind === 'text') return h('div.bubble', quoteEl(m), linkify(m.body));
+    if (m.kind === 'text') return h('div.bubble', quoteEl(m), richText(m.body));
     if (!f) return h('div.bubble.deleted', '檔案已不存在');
     const onLoad = { load: ctx.onMediaLoad };
     if (m.kind === 'image' && f.mime !== 'image/svg+xml') {
@@ -152,8 +185,6 @@ export function createMessageView(ctx) {
     const mine = m.mid === ctx.myId();
     if (m.kind === 'system') {
       entry.el = h('div.sys', { dataset: { id: m.id } }, h('span', m.body));
-    } else if (m.deleted) {
-      entry.el = h('div.sys', { dataset: { id: m.id } }, h('span', `${mine ? '你' : m.name} 已收回訊息`));
     } else {
       const cont = !startsBlock(prev, m);
       const classes = [mine && 'mine', cont && 'cont', m.kind === 'prompt' && 'prompt'].filter(Boolean).join(' ');
@@ -167,6 +198,8 @@ export function createMessageView(ctx) {
       );
       attachMenu(entry.el, () => ctx.menuItems(entry.m));
     }
+    // System notices ("加入群組"…): only the teacher gets a menu, to delete them.
+    if (ctx.isAdmin && m.kind === 'system') attachMenu(entry.el, () => ctx.menuItems(entry.m));
     nodes.push(entry.el);
     return { nodes, entry };
   }

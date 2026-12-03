@@ -280,7 +280,19 @@ svg.i { width: 22px; height: 22px; fill: currentColor; flex: none; }
 }
 
 /* ---------- composer ---------- */
-.composer { background: #fff; border-top: 1px solid var(--line); }
+.composer { background: #fff; border-top: 1px solid var(--line); position: relative; }
+.mention-pop {
+  position: absolute; left: 8px; bottom: 100%; margin-bottom: 6px; z-index: 20; min-width: 200px; max-width: calc(100% - 16px);
+  max-height: 280px; overflow-y: auto; background: #fff; border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); padding: 6px 0;
+}
+.mention-pop button {
+  display: flex; gap: 10px; align-items: center; width: 100%; border: 0; background: none; text-align: left;
+  padding: 7px 14px; font-size: 14px; cursor: pointer;
+}
+.mention-pop button.on, .mention-pop button:hover { background: var(--green-l); }
+.mention-pop .avatar { width: 28px; height: 28px; font-size: 13px; }
+.mention { color: #1d6fd8; font-weight: 600; }
+.mention.me { color: var(--ink); background: #ffe58a; border-radius: 4px; padding: 0 2px; }
 .reply-bar {
   display: flex; gap: 8px; align-items: center; padding: 6px 10px 6px 14px; background: #f7f7f2;
   border-bottom: 1px solid var(--line); font-size: 13px;

@@ -28,7 +28,6 @@ function intParam(v, label) {
 }
 
 function snippetOf(m) {
-  if (m.deleted) return `${m.name} 已收回訊息`;
   if (m.kind === 'system') return m.body;
   if (m.kind === 'image') return `${m.name}：[圖片]`;
   if (m.kind === 'video') return `${m.name}：[影片]`;
@@ -149,7 +148,9 @@ export function chatRoutes({ store, files, zips, hub, sync, identity, config }) 
       const raw = store.rawMessage(id);
       if (!raw) throw new HttpError(404, '找不到訊息');
       const { member, group, isAdmin } = identity(req, raw.group_id);
-      if (!isAdmin && raw.member_id !== member.id) throw new HttpError(403, '只能收回自己的訊息');
+      if (raw.deleted) throw new HttpError(404, '找不到訊息');
+      // The teacher may delete anything, system notices included; a student only their own messages.
+      if (!isAdmin && (raw.member_id !== member.id || raw.kind === 'system')) throw new HttpError(403, '只能收回自己的訊息');
       if (!isAdmin) assertOpen(group);
       store.deleteMessage(id);
       // Like LINE, an unsent file is gone for everyone, unless the course folder still lists it.

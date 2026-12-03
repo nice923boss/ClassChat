@@ -178,7 +178,7 @@ function rowToMessage(r) {
             id: r.reply_to,
             name: r.r_name,
             kind: r.r_kind,
-            text: r.r_deleted ? '（已收回的訊息）' : snippet(r.r_kind, r.r_body, r.r_fname),
+            text: r.r_deleted ? '（已刪除的訊息）' : snippet(r.r_kind, r.r_body, r.r_fname),
             thumb: !r.r_deleted && r.r_thumb ? `/t/${r.r_file}.jpg` : null,
           }
         : null,
@@ -351,9 +351,10 @@ export function openStore(dbPath, defaults = {}) {
     ),
     messageById: db.prepare(`${MESSAGE_SELECT} WHERE m.id = ?`),
     messageRaw: db.prepare('SELECT * FROM messages WHERE id = ?'),
-    messagesBefore: db.prepare(`${MESSAGE_SELECT} WHERE m.group_id = ? AND m.id < ? ORDER BY m.id DESC LIMIT ?`),
-    messagesAfter: db.prepare(`${MESSAGE_SELECT} WHERE m.group_id = ? AND m.id > ? ORDER BY m.id ASC LIMIT ?`),
-    messagesAll: db.prepare(`${MESSAGE_SELECT} WHERE m.group_id = ? ORDER BY m.id ASC`),
+    messagesBefore: db.prepare(`${MESSAGE_SELECT} WHERE m.group_id = ? AND m.deleted = 0 AND m.id < ? ORDER BY m.id DESC LIMIT ?`),
+    messagesAfter: db.prepare(`${MESSAGE_SELECT} WHERE m.group_id = ? AND m.deleted = 0 AND m.id > ? ORDER BY m.id ASC LIMIT ?`),
+    messagesAll: db.prepare(`${MESSAGE_SELECT} WHERE m.group_id = ? AND m.deleted = 0 ORDER BY m.id ASC`),
+    // Unsent or removed messages leave no trace in the chat; the row stays so reply quotes can say so.
     messageDelete: db.prepare('UPDATE messages SET deleted = 1 WHERE id = ?'),
     fileInsert: db.prepare(
       'INSERT INTO files (id, group_id, member_id, name, mime, ext, size, created_at, src_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
